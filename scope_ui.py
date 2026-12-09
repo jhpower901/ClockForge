@@ -443,23 +443,26 @@ class ScopeMainWindow(QMainWindow):
         # --- Shared Live Readout Banner ---
         banner = QHBoxLayout()
         self.orig_freq_label = QLabel("Original: ---")
-        self.orig_freq_label.setFont(QFont("Consolas", 24, QFont.Bold))
-        self.orig_freq_label.setStyleSheet("color: #00e676; padding: 4px;")
+        self.orig_freq_label.setStyleSheet(
+            "color: #00e676; font-family: Consolas; font-size: 22px; font-weight: bold; padding: 4px;"
+        )
 
         self.div_freq_label = QLabel("Divided: ---")
-        self.div_freq_label.setFont(QFont("Consolas", 13))
-        self.div_freq_label.setStyleSheet("color: #ffd54f; padding: 4px;")
+        self.div_freq_label.setStyleSheet(
+            "color: #ffd54f; font-family: Consolas; font-size: 14px; font-weight: bold; padding: 4px;"
+        )
 
         self.tag_label = QLabel("FPGA Tag: -")
-        self.tag_label.setFont(QFont("Consolas", 11))
-        self.tag_label.setStyleSheet("color: #ce93d8; padding: 4px;")
+        self.tag_label.setStyleSheet(
+            "color: #ce93d8; font-family: Consolas; font-size: 12px; padding: 4px;"
+        )
 
         self.method_badge = QLabel("IDLE")
         self.method_badge.setAlignment(Qt.AlignCenter)
         self.method_badge.setFixedWidth(105)
-        self.method_badge.setFont(QFont("Consolas", 12, QFont.Bold))
         self.method_badge.setStyleSheet(
-            "background-color: #424242; color: white; border-radius: 6px; padding: 6px;"
+            "background-color: #424242; color: white; font-family: Consolas; "
+            "font-size: 13px; font-weight: bold; border-radius: 6px; padding: 6px;"
         )
 
         banner.addWidget(self.orig_freq_label, stretch=2)
@@ -471,8 +474,8 @@ class ScopeMainWindow(QMainWindow):
         # --- Main Tabs ---
         pg.setConfigOptions(antialias=True)
         self.tabs = QTabWidget()
-        self.tabs.addTab(self._build_scope_tab(), "1. Oscilloscope & Live Waveform")
-        self.tabs.addTab(self._build_dco_tab(), "2. DCO Auto-Config & Characterization")
+        self.tabs.addTab(self._build_scope_tab(), "1. Oscilloscope && Live Waveform")
+        self.tabs.addTab(self._build_dco_tab(), "2. DCO Auto-Config && Characterization")
         root_layout.addWidget(self.tabs, stretch=1)
 
     def _build_scope_tab(self) -> QWidget:
@@ -554,7 +557,7 @@ class ScopeMainWindow(QMainWindow):
         meas_form.addRow(self.wf_enable_cb)
         ctrl_col.addWidget(meas_grp)
 
-        scope_grp = QGroupBox("Scope Horizontal & Trigger")
+        scope_grp = QGroupBox("Scope Horizontal && Trigger")
         scope_form = QFormLayout(scope_grp)
 
         self.tb_combo = QComboBox()
@@ -593,7 +596,7 @@ class ScopeMainWindow(QMainWindow):
         scope_form.addRow("Presets:", trig_preset_row)
         ctrl_col.addWidget(scope_grp)
 
-        log_grp = QGroupBox("Logging & Plot")
+        log_grp = QGroupBox("Logging && Plot")
         log_layout = QVBoxLayout(log_grp)
         self.log_btn = QPushButton("Start CSV Logging")
         self.log_btn.clicked.connect(self._toggle_csv_logging)
@@ -778,7 +781,7 @@ class ScopeMainWindow(QMainWindow):
             self.man_div_combo.addItem(f"DIV={k} (2^{k} = {1 << k})", k)
         self.man_div_combo.setCurrentIndex(0)
 
-        self.man_en_cb = QCheckBox("EN = 1 (Run OSC & Divider)")
+        self.man_en_cb = QCheckBox("EN = 1 (Run OSC && Divider)")
         self.man_en_cb.setChecked(True)
 
         self.man_sel_combo = QComboBox()
@@ -830,9 +833,14 @@ class ScopeMainWindow(QMainWindow):
                 "Note",
             ]
         )
-        self.result_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
-        self.result_table.horizontalHeader().setStretchLastSection(True)
+        self.result_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.result_table.setSelectionBehavior(QTableWidget.SelectRows)
         self.result_table.setAlternatingRowColors(True)
+        hdr = self.result_table.horizontalHeader()
+        hdr.setSectionResizeMode(QHeaderView.Interactive)
+        hdr.setStretchLastSection(True)
+        for col, w in enumerate([68, 56, 112, 92, 145, 92, 112, 112, 72, 220]):
+            self.result_table.setColumnWidth(col, w)
         right_col.addWidget(self.result_table, stretch=3)
 
         self.dco_log_box = QPlainTextEdit()
@@ -870,7 +878,16 @@ class ScopeMainWindow(QMainWindow):
             QPushButton:pressed { background-color: #007acc; }
             QPushButton:disabled { color: #777; background-color: #252526; }
             QLineEdit, QPlainTextEdit, QComboBox, QSpinBox, QDoubleSpinBox {
-                background-color: #252526; border: 1px solid #555; border-radius: 3px; padding: 3px;
+                background-color: #252526; border: 1px solid #555; border-radius: 3px;
+                padding: 3px 6px; color: #f0f0f0;
+            }
+            QSpinBox::up-button, QDoubleSpinBox::up-button,
+            QSpinBox::down-button, QDoubleSpinBox::down-button {
+                background-color: #3c3c3c; border: 1px solid #555; width: 16px;
+            }
+            QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover,
+            QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover {
+                background-color: #505050;
             }
             QTableWidget {
                 background-color: #1a1a1a; alternate-background-color: #222222; gridline-color: #333;
@@ -938,7 +955,7 @@ class ScopeMainWindow(QMainWindow):
         self.connect_btn.setText("Disconnect")
         self.connect_btn.setEnabled(True)
         self.mock_checkbox.setEnabled(False)
-        self.t_start = time.time()
+        self._clear_trend()
 
     def _on_disconnected(self) -> None:
         self.idn_label.setText("Status: Disconnected")
@@ -947,7 +964,8 @@ class ScopeMainWindow(QMainWindow):
         self.mock_checkbox.setEnabled(True)
         self.method_badge.setText("IDLE")
         self.method_badge.setStyleSheet(
-            "background-color: #424242; color: white; border-radius: 6px; padding: 6px;"
+            "background-color: #424242; color: white; font-family: Consolas; "
+            "font-size: 13px; font-weight: bold; border-radius: 6px; padding: 6px;"
         )
 
     def _on_scope_error(self, msg: str) -> None:
@@ -961,10 +979,13 @@ class ScopeMainWindow(QMainWindow):
             self.method_badge.setText(meas.method)
             bg = "#1565c0" if meas.method in ("COUNTER", "FREQ") else "#ef6c00"
             self.method_badge.setStyleSheet(
-                f"background-color: {bg}; color: white; border-radius: 6px; padding: 6px;"
+                f"background-color: {bg}; color: white; font-family: Consolas; "
+                "font-size: 13px; font-weight: bold; border-radius: 6px; padding: 6px;"
             )
 
-            self.trend_t.append(meas.timestamp - self.t_start)
+            if not self.trend_t:
+                self.t_start = meas.timestamp
+            self.trend_t.append(max(0.0, meas.timestamp - self.t_start))
             self.trend_f.append(meas.original_hz)
             self.trend_curve.setData(list(self.trend_t), list(self.trend_f))
 
@@ -979,7 +1000,8 @@ class ScopeMainWindow(QMainWindow):
             self.div_freq_label.setText("Divided: NO SIGNAL")
             self.method_badge.setText("FAIL")
             self.method_badge.setStyleSheet(
-                "background-color: #c62828; color: white; border-radius: 6px; padding: 6px;"
+                "background-color: #c62828; color: white; font-family: Consolas; "
+                "font-size: 13px; font-weight: bold; border-radius: 6px; padding: 6px;"
             )
 
     def _on_waveform(self, wf: WaveformData) -> None:
