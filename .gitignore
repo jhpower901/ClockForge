@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+results/
+clock_log_*.csv
+.vscode/
+.idea/
