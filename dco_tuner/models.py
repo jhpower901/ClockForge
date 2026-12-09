@@ -16,7 +16,59 @@ from enum import Enum
 from typing import Any, Optional
 
 
-CLK_CHECK_DIVIDER = 1 << 15  # 32,768 (XSTG0..XSTG14 fixed output on CLK_CHECK)
+CLK_CHECK_DIVIDER = 1 << 15  # 32,768 (default XSTG0..XSTG14 fixed output on CLK_CHECK)
+
+
+@dataclass(frozen=True)
+class DCOSpec:
+    """
+    Extensible hardware specification for a DCO block.
+    Defaults match the OSC/DCO schematic netlist:
+      - D[3:0]          : 4 bits (0..15), D=0 turns off all footer NMOS
+      - DIV[3:0]        : 4 bits (0..15), internal CLKOUT divider 2^0..2^15
+      - CLK_CHECK pin   : fixed 2^15 (32,768) divider
+    Users can override any parameter for future chips or custom test setups.
+    """
+
+    d_bits: int = 4
+    div_bits: int = 4
+    clk_check_divider: int = CLK_CHECK_DIVIDER
+    d_zero_is_off: bool = True
+    custom_div_ratios: Optional[tuple[int, ...]] = None  # Optional non-power-of-2 table
+
+    @property
+    def max_d_code(self) -> int:
+        return (1 << self.d_bits) - 1
+
+    @property
+    def num_d_codes(self) -> int:
+        return 1 << self.d_bits
+
+    @property
+    def max_div_code(self) -> int:
+        if self.custom_div_ratios is not None:
+            return len(self.custom_div_ratios) - 1
+        return (1 << self.div_bits) - 1
+
+    def divider_ratio_for(self, div_code: int) -> int:
+        if self.custom_div_ratios is not None:
+            return self.custom_div_ratios[div_code]
+        return 1 << div_code
+
+    def all_div_codes(self) -> range:
+        return range(self.max_div_code + 1)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "d_bits": self.d_bits,
+            "div_bits": self.div_bits,
+            "clk_check_divider": self.clk_check_divider,
+            "d_zero_is_off": self.d_zero_is_off,
+            "custom_div_ratios": list(self.custom_div_ratios) if self.custom_div_ratios else None,
+        }
+
+
+DEFAULT_DCO_SPEC = DCOSpec()
 
 
 class MatchStatus(str, Enum):
@@ -29,19 +81,19 @@ class MatchStatus(str, Enum):
 class DCOConfig:
     """
     Configuration for a single DCO instance matching netlist pins:
-      D[3:0], DIV[3:0], EN, DCO_SEL.
+      D[d_bits-1:0], DIV[div_bits-1:0], EN, DCO_SEL.
     """
 
-    d: int = 1            # D[3:0] (0..15): NMOS footer width control (0=OFF, 1..15=1W..15W)
-    div: int = 0          # DIV[3:0] (0..15): CLKOUT divider = 2^div (1..32768)
+    d: int = 1            # D[3:0] default (0..15, extensible for wider D)
+    div: int = 0          # DIV[3:0] default (0..15 -> 2^0..2^15)
     en: bool = True       # EN: 1 = Run, 0 = Stop OSC & Reset divider FFs
     dco_sel: bool = True  # DCO_SEL: 1 = OSC_CLK (internal), 0 = PAD_CLK (external)
 
     def __post_init__(self) -> None:
-        if not (0 <= self.d <= 15):
-            raise ValueError(f"D[3:0] must be 0..15, got {self.d}")
-        if not (0 <= self.div <= 15):
-            raise ValueError(f"DIV[3:0] must be 0..15, got {self.div}")
+        if self.d < 0:
+            raise ValueError(f"D code must be >= 0, got {self.d}")
+        if self.div < 0:
+            raise ValueError(f"DIV code must be >= 0, got {self.div}")
 
     # Backwards-compatible aliases
     @property
@@ -163,9 +215,14 @@ class TestCondition:
     tolerance_pct: float = 2.0
     device_ids: list[str] = field(default_factory=list)  # Empty = all connected devices
     dco_ids: list[int] = field(default_factory=lambda: [0, 1])
-    verify_on_hw: bool = True  # Apply best config and verify via CLK_CHECK (2^15)
+    verify_on_hw: bool = True  # Apply best config and verify via CLK_CHECK
     samples_per_point: int = 2
     settling_time_s: float = 0.25
+    # Extensible hardware spec & multi-channel / parallel controls
+    dco_spec: DCOSpec = field(default_factory=DCOSpec)
+    # Optional mapping: dco_id -> scope channel (e.g. {0: "CHANnel1", 1: "CHANnel2"})
+    dco_channel_map: dict[int, str] = field(default_factory=dict)
+    parallel_devices: bool = False  # True when each JTAG device has its own measurement source
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

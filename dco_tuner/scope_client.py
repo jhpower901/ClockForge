@@ -49,6 +49,10 @@ class FrequencyMeasurementSource(ABC):
     def set_divider(self, divider: int) -> None:
         pass
 
+    def set_channel(self, channel: str) -> None:
+        """Optional: switch oscilloscope input channel (e.g., CHANnel1 / CHANnel2)."""
+        pass
+
     @abstractmethod
     def set_sim_freq(self, original_hz: float) -> None:
         pass
@@ -118,6 +122,9 @@ class ScopeIPCClient(FrequencyMeasurementSource):
 
     def set_divider(self, divider: int) -> None:
         self._send_cmd({"cmd": "set_divider", "divider": divider})
+
+    def set_channel(self, channel: str) -> None:
+        self._send_cmd({"cmd": "set_channel", "channel": channel})
 
     def set_sim_freq(self, original_hz: float) -> None:
         self._send_cmd({"cmd": "set_sim_freq", "original_hz": original_hz})
@@ -301,6 +308,9 @@ class DirectScopeMeasurementSource(FrequencyMeasurementSource):
 
     def set_divider(self, divider: int) -> None:
         self._send_cmd({"cmd": "set_divider", "divider": max(1, int(divider))})
+
+    def set_channel(self, channel: str) -> None:
+        self._send_cmd({"cmd": "set_channel", "channel": str(channel)})
 
     def set_sim_freq(self, original_hz: float) -> None:
         self._send_cmd({"cmd": "set_sim_freq", "original_hz": float(original_hz)})

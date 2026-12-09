@@ -13,7 +13,7 @@ import socket
 import threading
 from typing import Any, Callable, Optional
 
-from .models import TestCondition
+from .models import DCOSpec, TestCondition
 
 
 class ExternalConditionServer:
@@ -112,6 +112,22 @@ class ExternalConditionServer:
 
         if cmd in ("run_auto_config", "characterize_only"):
             try:
+                spec_raw = msg.get("dco_spec") or {}
+                dco_spec = DCOSpec(
+                    d_bits=int(spec_raw.get("d_bits", 4)),
+                    div_bits=int(spec_raw.get("div_bits", 4)),
+                    clk_check_divider=int(
+                        spec_raw.get("clk_check_divider", msg.get("clk_check_divider", 1 << 15))
+                    ),
+                    d_zero_is_off=bool(spec_raw.get("d_zero_is_off", True)),
+                    custom_div_ratios=(
+                        tuple(int(x) for x in spec_raw["custom_div_ratios"])
+                        if spec_raw.get("custom_div_ratios")
+                        else None
+                    ),
+                )
+                ch_map_raw = msg.get("dco_channel_map") or {}
+                dco_channel_map = {int(k): str(v) for k, v in ch_map_raw.items()}
                 cond = TestCondition(
                     chip_id=str(msg.get("chip_id", "CHIP_01")),
                     temperature_c=float(msg.get("temperature_c", 25.0)),
@@ -126,6 +142,9 @@ class ExternalConditionServer:
                     verify_on_hw=bool(msg.get("verify_on_hw", True)),
                     samples_per_point=int(msg.get("samples_per_point", 2)),
                     settling_time_s=float(msg.get("settling_time_s", 0.25)),
+                    dco_spec=dco_spec,
+                    dco_channel_map=dco_channel_map,
+                    parallel_devices=bool(msg.get("parallel_devices", False)),
                 )
             except Exception as exc:
                 reply({"type": "error", "message": f"Invalid condition fields: {exc}"})

@@ -8,9 +8,11 @@ from .engine import DCOAutoConfigEngine
 from .jtag_wrapper import JTAGDeviceWrapper, MockJTAGWrapper, MultiJTAGManager
 from .models import (
     CLK_CHECK_DIVIDER,
+    DEFAULT_DCO_SPEC,
     CharacterizationPoint,
     DCOCharacterization,
     DCOConfig,
+    DCOSpec,
     MatchStatus,
     TargetSearchResult,
     TestCondition,
@@ -26,10 +28,12 @@ from .scope_client import (
 
 __all__ = [
     "CLK_CHECK_DIVIDER",
+    "DEFAULT_DCO_SPEC",
     "CharacterizationPoint",
     "DCOAutoConfigEngine",
     "DCOCharacterization",
     "DCOConfig",
+    "DCOSpec",
     "DirectScopeMeasurementSource",
     "ExternalConditionServer",
     "FrequencyMeasurementSource",

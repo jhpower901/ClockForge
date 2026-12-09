@@ -62,6 +62,7 @@ from dco_tuner import (
     DCOAutoConfigEngine,
     DCOCharacterization,
     DCOConfig,
+    DCOSpec,
     DirectScopeMeasurementSource,
     ExternalConditionServer,
     MatchStatus,
@@ -676,14 +677,50 @@ class ScopeMainWindow(QMainWindow):
 
         self.verify_cb = QCheckBox("Verify Best Config on Scope")
         self.verify_cb.setChecked(True)
-        self.rechar_cb = QCheckBox("Force 16-pt Re-Characterization")
+        self.rechar_cb = QCheckBox("Force Re-Characterization")
         self.rechar_cb.setChecked(True)
+
+        # Extensible DCO Spec controls (defaults match OSC/DCO netlist)
+        spec_row = QHBoxLayout()
+        self.clk_check_div_spin = QSpinBox()
+        self.clk_check_div_spin.setRange(1, 16_777_216)
+        self.clk_check_div_spin.setValue(CLK_CHECK_DIVIDER)
+        self.clk_check_div_spin.setToolTip("CLK_CHECK 핀의 고정 분주비 (기본 2^15 = 32768)")
+
+        self.d_bits_spin = QSpinBox()
+        self.d_bits_spin.setRange(1, 8)
+        self.d_bits_spin.setValue(4)
+        self.d_bits_spin.setPrefix("D:")
+        self.d_bits_spin.setSuffix("b")
+
+        self.div_bits_spin = QSpinBox()
+        self.div_bits_spin.setRange(1, 6)
+        self.div_bits_spin.setValue(4)
+        self.div_bits_spin.setPrefix("DIV:")
+        self.div_bits_spin.setSuffix("b")
+
+        spec_row.addWidget(self.clk_check_div_spin, stretch=2)
+        spec_row.addWidget(self.d_bits_spin, stretch=1)
+        spec_row.addWidget(self.div_bits_spin, stretch=1)
+
+        # Optional per-DCO oscilloscope channel mapping (e.g., DCO0->CH1, DCO1->CH2)
+        ch_map_row = QHBoxLayout()
+        self.dco0_ch_combo = QComboBox()
+        self.dco0_ch_combo.addItems(["Auto(Keep)", "CHANnel1", "CHANnel2", "CHANnel3", "CHANnel4"])
+        self.dco1_ch_combo = QComboBox()
+        self.dco1_ch_combo.addItems(["Auto(Keep)", "CHANnel1", "CHANnel2", "CHANnel3", "CHANnel4"])
+        ch_map_row.addWidget(QLabel("DCO0:"))
+        ch_map_row.addWidget(self.dco0_ch_combo)
+        ch_map_row.addWidget(QLabel("DCO1:"))
+        ch_map_row.addWidget(self.dco1_ch_combo)
 
         cond_form.addRow("Chip ID:", self.chip_edit)
         cond_form.addRow("Temperature:", self.temp_spin)
         cond_form.addRow("Tolerance (±%):", self.tol_spin)
         cond_form.addRow("JTAG Devices:", dev_row)
         cond_form.addRow("Target DCOs:", dco_row)
+        cond_form.addRow("CLK_CHECK Div:", spec_row)
+        cond_form.addRow("Scope Ch Map:", ch_map_row)
         cond_form.addRow("Target Freqs:", self.target_freqs_edit)
         cond_form.addRow(self.verify_cb)
         cond_form.addRow(self.rechar_cb)
@@ -986,6 +1023,18 @@ class ScopeMainWindow(QMainWindow):
             raise ValueError("최소 1개 이상의 DCO를 선택하세요.")
 
         targets = [] if char_only else parse_freq_list(self.target_freqs_edit.toPlainText())
+        spec = DCOSpec(
+            d_bits=self.d_bits_spin.value(),
+            div_bits=self.div_bits_spin.value(),
+            clk_check_divider=self.clk_check_div_spin.value(),
+            d_zero_is_off=True,
+        )
+        ch_map: dict[int, str] = {}
+        if self.dco0_ch_combo.currentIndex() > 0:
+            ch_map[0] = self.dco0_ch_combo.currentText()
+        if self.dco1_ch_combo.currentIndex() > 0:
+            ch_map[1] = self.dco1_ch_combo.currentText()
+
         return TestCondition(
             chip_id=self.chip_edit.text().strip() or "CHIP_01",
             temperature_c=self.temp_spin.value(),
@@ -995,6 +1044,8 @@ class ScopeMainWindow(QMainWindow):
             dco_ids=selected_dcos,
             verify_on_hw=self.verify_cb.isChecked(),
             settling_time_s=0.15 if self.mock_checkbox.isChecked() else 0.35,
+            dco_spec=spec,
+            dco_channel_map=ch_map,
         )
 
     def _start_dco_ui_job(self, char_only: bool) -> None:
@@ -1180,7 +1231,7 @@ class ScopeMainWindow(QMainWindow):
         dev.select_output_mux(dco_id)
         dev.write_dco_config(dco_id, cfg)
         # CLK_CHECK is always 2^15 divided
-        self.direct_source.set_divider(CLK_CHECK_DIVIDER)
+        self.direct_source.set_divider(self.clk_check_div_spin.value())
         self.direct_source.set_tag(
             f"MAN|{dev_id}|DCO{dco_id}|D={cfg.d}|DIV={cfg.div}|EN={int(cfg.en)}|SEL={int(cfg.dco_sel)}"
         )
