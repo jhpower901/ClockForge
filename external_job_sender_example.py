@@ -55,8 +55,8 @@ def send_condition_to_ui(
                         f"  {r['device_id']}/DCO{r['dco_id']} | "
                         f"Target={format_freq(r['target_hz']):>12s} | "
                         f"Status={r['status']:9s} | "
-                        f"NMOS={cfg.get('nmos_code', '-'):>2} | "
-                        f"Div=2^{cfg.get('div_sel', '-')} | "
+                        f"D={cfg.get('D', '-'):>2} | "
+                        f"DIV=2^{cfg.get('DIV', '-')} | "
                         f"Err={r['error_pct']:+6.2f}% | {r['note']}"
                     )
                 break

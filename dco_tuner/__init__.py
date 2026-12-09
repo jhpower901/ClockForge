@@ -7,6 +7,7 @@ from .condition_server import ExternalConditionServer
 from .engine import DCOAutoConfigEngine
 from .jtag_wrapper import JTAGDeviceWrapper, MockJTAGWrapper, MultiJTAGManager
 from .models import (
+    CLK_CHECK_DIVIDER,
     CharacterizationPoint,
     DCOCharacterization,
     DCOConfig,
@@ -24,6 +25,7 @@ from .scope_client import (
 )
 
 __all__ = [
+    "CLK_CHECK_DIVIDER",
     "CharacterizationPoint",
     "DCOAutoConfigEngine",
     "DCOCharacterization",

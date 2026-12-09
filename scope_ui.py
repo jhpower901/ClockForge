@@ -58,6 +58,7 @@ from PySide6.QtWidgets import (
 )
 
 from dco_tuner import (
+    CLK_CHECK_DIVIDER,
     DCOAutoConfigEngine,
     DCOCharacterization,
     DCOConfig,
@@ -340,7 +341,7 @@ class ScopeMainWindow(QMainWindow):
         start_mock: bool = False,
     ) -> None:
         super().__init__()
-        self.setWindowTitle("DSO-X 2012A Scope & Multi-JTAG DCO Auto-Config Studio")
+        self.setWindowTitle("ClockForge — Oscilloscope & Multi-JTAG DCO Auto-Config Studio")
         self.resize(1400, 880)
 
         self.ipc_port = ipc_port
@@ -718,7 +719,7 @@ class ScopeMainWindow(QMainWindow):
         act_layout.addWidget(self.dco_progress)
         left_col.addWidget(act_grp)
 
-        man_grp = QGroupBox("3. Manual DCO Register Control")
+        man_grp = QGroupBox("3. Manual DCO Pin Control (D[3:0], DIV[3:0], EN, DCO_SEL)")
         man_form = QFormLayout(man_grp)
 
         self.man_dev_combo = QComboBox()
@@ -727,25 +728,35 @@ class ScopeMainWindow(QMainWindow):
         self.man_dco_combo.addItems(["DCO 0", "DCO 1"])
 
         nmos_row = QHBoxLayout()
-        self.cb_8w = QCheckBox("8W")
-        self.cb_4w = QCheckBox("4W")
-        self.cb_2w = QCheckBox("2W")
-        self.cb_1w = QCheckBox("1W")
+        self.cb_8w = QCheckBox("D<3> 8W")
+        self.cb_4w = QCheckBox("D<2> 4W")
+        self.cb_2w = QCheckBox("D<1> 2W")
+        self.cb_1w = QCheckBox("D<0> 1W")
+        self.cb_1w.setChecked(True)
         for cb in (self.cb_8w, self.cb_4w, self.cb_2w, self.cb_1w):
             nmos_row.addWidget(cb)
 
         self.man_div_combo = QComboBox()
         for k in range(16):
-            self.man_div_combo.addItem(f"2^{k} ({1 << k})", k)
-        self.man_div_combo.setCurrentIndex(15)
+            self.man_div_combo.addItem(f"DIV={k} (2^{k} = {1 << k})", k)
+        self.man_div_combo.setCurrentIndex(0)
 
-        apply_man_btn = QPushButton("Apply Manual Config to FPGA")
+        self.man_en_cb = QCheckBox("EN = 1 (Run OSC & Divider)")
+        self.man_en_cb.setChecked(True)
+
+        self.man_sel_combo = QComboBox()
+        self.man_sel_combo.addItem("DCO_SEL=1 (Internal OSC_CLK)", True)
+        self.man_sel_combo.addItem("DCO_SEL=0 (External PAD_CLK)", False)
+
+        apply_man_btn = QPushButton("Apply Manual Pins to FPGA")
         apply_man_btn.clicked.connect(self._on_apply_manual_dco)
 
         man_form.addRow("Device:", self.man_dev_combo)
         man_form.addRow("DCO:", self.man_dco_combo)
-        man_form.addRow("NMOS Width:", nmos_row)
-        man_form.addRow("Internal Mux:", self.man_div_combo)
+        man_form.addRow("D[3:0]:", nmos_row)
+        man_form.addRow("DIV[3:0]:", self.man_div_combo)
+        man_form.addRow("DCO_SEL:", self.man_sel_combo)
+        man_form.addRow(self.man_en_cb)
         man_form.addRow(apply_man_btn)
         left_col.addWidget(man_grp)
 
@@ -757,11 +768,13 @@ class ScopeMainWindow(QMainWindow):
         right_col = QVBoxLayout(right_w)
         right_col.setContentsMargins(6, 0, 0, 0)
 
-        self.char_plot = pg.PlotWidget(title="16-Point DCO Characterization (NMOS 0..15 vs Base f_osc)")
+        self.char_plot = pg.PlotWidget(
+            title="16-Point DCO Characterization (D[3:0] vs OSC_CLK via CLK_CHECK 2^15)"
+        )
         self.char_plot.setBackground("#121212")
         self.char_plot.showGrid(x=True, y=True, alpha=0.3)
-        self.char_plot.setLabel("left", "Base Osc Freq", units="Hz")
-        self.char_plot.setLabel("bottom", "4-bit NMOS Code (0=0W .. 15=15W)")
+        self.char_plot.setLabel("left", "OSC_CLK Freq", units="Hz")
+        self.char_plot.setLabel("bottom", "D[3:0] (0=OFF, 1=1W .. 15=15W)")
         self.char_plot.addLegend()
         right_col.addWidget(self.char_plot, stretch=2)
 
@@ -770,12 +783,12 @@ class ScopeMainWindow(QMainWindow):
             [
                 "Device",
                 "DCO",
-                "Target Freq",
+                "Target CLKOUT",
                 "Status",
-                "NMOS (Bits)",
-                "Div Mux",
-                "Predicted",
-                "Measured",
+                "D[3:0]",
+                "DIV[3:0]",
+                "Pred CLKOUT",
+                "Meas CLKOUT",
                 "Error (%)",
                 "Note",
             ]
@@ -1151,23 +1164,29 @@ class ScopeMainWindow(QMainWindow):
     def _on_apply_manual_dco(self) -> None:
         dev_id = self.man_dev_combo.currentText()
         dco_id = self.man_dco_combo.currentIndex()
-        div_sel = self.man_div_combo.currentData()
-        cfg = DCOConfig.from_widths(
-            w1=self.cb_1w.isChecked(),
-            w2=self.cb_2w.isChecked(),
-            w4=self.cb_4w.isChecked(),
-            w8=self.cb_8w.isChecked(),
-            div_sel=div_sel,
-            enabled=True,
+        div_code = self.man_div_combo.currentData()
+        en = self.man_en_cb.isChecked()
+        dco_sel = bool(self.man_sel_combo.currentData())
+        cfg = DCOConfig.from_pins(
+            d0=self.cb_1w.isChecked(),
+            d1=self.cb_2w.isChecked(),
+            d2=self.cb_4w.isChecked(),
+            d3=self.cb_8w.isChecked(),
+            div=div_code,
+            en=en,
+            dco_sel=dco_sel,
         )
         dev = self.jtag_manager.get_device(dev_id)
         dev.select_output_mux(dco_id)
         dev.write_dco_config(dco_id, cfg)
-        self.direct_source.set_divider(cfg.divider_ratio)
-        self.direct_source.set_tag(f"MAN|{dev_id}|DCO{dco_id}|N={cfg.nmos_code}|D=2^{div_sel}")
+        # CLK_CHECK is always 2^15 divided
+        self.direct_source.set_divider(CLK_CHECK_DIVIDER)
+        self.direct_source.set_tag(
+            f"MAN|{dev_id}|DCO{dco_id}|D={cfg.d}|DIV={cfg.div}|EN={int(cfg.en)}|SEL={int(cfg.dco_sel)}"
+        )
         self._append_dco_log(
-            f"[Manual] {dev_id}/DCO{dco_id} <- NMOS={cfg.nmos_code} ({cfg.nmos_bits_str}), "
-            f"Div=2^{cfg.div_sel} ({cfg.divider_ratio})"
+            f"[Manual] {dev_id}/DCO{dco_id} <- D={cfg.d} ({cfg.d_bits_str}), "
+            f"DIV={cfg.div} (2^{cfg.div}), EN={int(cfg.en)}, DCO_SEL={int(cfg.dco_sel)}"
         )
 
     def _on_dco_export(self) -> None:

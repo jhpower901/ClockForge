@@ -123,7 +123,6 @@ class ExternalConditionServer:
                     tolerance_pct=float(msg.get("tolerance_pct", 2.0)),
                     device_ids=[str(d) for d in msg.get("device_ids", [])],
                     dco_ids=[int(d) for d in msg.get("dco_ids", [0, 1])],
-                    obs_div_sel=int(msg.get("obs_div_sel", 15)),
                     verify_on_hw=bool(msg.get("verify_on_hw", True)),
                     samples_per_point=int(msg.get("samples_per_point", 2)),
                     settling_time_s=float(msg.get("settling_time_s", 0.25)),

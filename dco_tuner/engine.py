@@ -1,15 +1,24 @@
 """
 DCO Characterization & Target-Frequency Auto-Configuration Engine.
 
-Capabilities:
-1. 16-Point DCO Characterization:
-   Sweeps 4-bit NMOS width (0..15) with an observation divider (default 2^15)
-   to map the complete oscillation frequency table f_osc[0..15] for each DCO.
-2. Target Frequency List Auto-Search:
-   Evaluates all 16 (NMOS) x 16 (internal mux divider 2^0..2^15) = 256 hardware
-   states against each target frequency, optionally applies & verifies on the
-   FPGA + oscilloscope, and classifies each target as MATCHED or GREY_ZONE.
-3. Multi-JTAG / Multi-DCO orchestration + CSV/JSON result export.
+Matched to the OSC/DCO schematic netlist:
+- External monitor pin `CLK_CHECK` is ALWAYS genclk / 2^15 (32,768),
+  independent of `DIV[3:0]`.
+- Internal `CLKOUT` = genclk / 2^DIV[3:0] (where `genclk = OSC_CLK` when `DCO_SEL=1`).
+- `EN=1` enables both the 21-stage DCINV ring oscillator and the 15-stage divider.
+- `D[3:0]=0` turns off all 4 NMOS footers (no oscillation); `D[3:0]=1..15` oscillates.
+
+Workflow:
+1. 16-Point Characterization (`characterize_dco`):
+   Sweeps `D[3:0] = 0..15` with `EN=1, DCO_SEL=1, DIV=0`. Measures `CLK_CHECK`
+   (always 2^15 divided) and reconstructs `f_osc = f_clk_check * 32,768`.
+   Gracefully marks `D=0` as non-oscillating (FAIL) without interrupting the sweep.
+2. Target Frequency List Auto-Search (`search_target_frequencies`):
+   Evaluates all valid `(D[3:0], DIV[3:0])` pairs for `CLKOUT = f_osc(D) / 2^DIV`.
+   Applies the best `DCOConfig(d, div, en=True, dco_sel=True)` via JTAG and
+   verifies `f_osc` directly on `CLK_CHECK` (keeping scope divider fixed at 32,768!),
+   then computes `measured_clkout = (f_clk_check * 32,768) / 2^DIV` and classifies
+   as `MATCHED` or `GREY_ZONE`.
 """
 
 from __future__ import annotations
@@ -21,8 +30,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
 
-from .jtag_wrapper import JTAGDeviceWrapper, MockJTAGWrapper, MultiJTAGManager
+from .jtag_wrapper import MockJTAGWrapper, MultiJTAGManager
 from .models import (
+    CLK_CHECK_DIVIDER,
     CharacterizationPoint,
     DCOCharacterization,
     DCOConfig,
@@ -41,11 +51,9 @@ class DCOAutoConfigEngine:
         self,
         jtag_manager: MultiJTAGManager,
         scope_source: FrequencyMeasurementSource,
-        max_direct_verify_hz: float = 20e6,
     ) -> None:
         self.jtag_manager = jtag_manager
         self.scope_source = scope_source
-        self.max_direct_verify_hz = max_direct_verify_hz
 
         # Cache of characterization tables keyed by (chip_id, temperature_c, device_id, dco_id)
         self.char_cache: dict[tuple[str, float, str, int], DCOCharacterization] = {}
@@ -63,14 +71,14 @@ class DCOAutoConfigEngine:
         return self._cancel_event.is_set()
 
     def get_active_sim_hz(self) -> float:
-        """Helper for LocalSimMeasurementSource to read the currently selected MockJTAGWrapper."""
+        """Helper for LocalSimMeasurementSource to read the active MockJTAGWrapper's CLK_CHECK."""
         if self._active_device_id is not None:
             dev = self.jtag_manager.get_device(self._active_device_id)
             if isinstance(dev, MockJTAGWrapper):
-                return dev.get_active_output_hz()
+                return dev.get_clk_check_hz()
         for dev in self.jtag_manager.devices():
             if isinstance(dev, MockJTAGWrapper):
-                return dev.get_active_output_hz()
+                return dev.get_clk_check_hz()
         return 0.0
 
     def characterize_dco(
@@ -82,9 +90,8 @@ class DCOAutoConfigEngine:
         on_log: Optional[Callable[[str], None]] = None,
     ) -> DCOCharacterization:
         """
-        Perform 16-point characterization (4-bit NMOS code 0..15) for one DCO.
-        Fixes internal mux divider to `condition.obs_div_sel` (default 15 -> 2^15)
-        so even 900 MHz DCOs divide down to ~27.47 kHz for the oscilloscope.
+        Perform 16-point characterization (D[3:0] = 0..15) for one DCO.
+        Sets EN=1, DCO_SEL=1 (internal OSC_CLK), DIV=0, and measures CLK_CHECK (fixed 2^15).
         """
         dev = self.jtag_manager.get_device(device_id)
         if not dev.is_connected:
@@ -94,51 +101,51 @@ class DCOAutoConfigEngine:
 
         self._active_device_id = device_id
         dev.select_output_mux(dco_id)
-
-        obs_div_sel = condition.obs_div_sel
-        obs_divider = 1 << obs_div_sel
-        self.scope_source.set_divider(obs_divider)
+        self.scope_source.set_divider(CLK_CHECK_DIVIDER)
 
         char = DCOCharacterization(
             chip_id=condition.chip_id,
             temperature_c=condition.temperature_c,
             device_id=device_id,
             dco_id=dco_id,
-            obs_div_sel=obs_div_sel,
+            clk_check_divider=CLK_CHECK_DIVIDER,
         )
 
         if on_log:
             on_log(
                 f"[{device_id}/DCO{dco_id}] 16-pt Characterization 시작 "
-                f"(Chip={condition.chip_id}, Temp={condition.temperature_c:.1f}°C, ObsDiv=2^{obs_div_sel})"
+                f"(Chip={condition.chip_id}, Temp={condition.temperature_c:.1f}°C, "
+                f"EN=1, DCO_SEL=1, CLK_CHECK=2^15)"
             )
 
-        for code in range(16):
+        for d_code in range(16):
             if self.is_cancelled:
                 if on_log:
                     on_log(f"[{device_id}/DCO{dco_id}] Characterization 중단됨.")
                 break
 
-            cfg = DCOConfig(nmos_code=code, div_sel=obs_div_sel, enabled=True)
+            cfg = DCOConfig(d=d_code, div=0, en=True, dco_sel=True)
             dev.write_dco_config(dco_id, cfg)
             self.scope_source.set_tag(
-                f"{condition.chip_id}|T={condition.temperature_c:.0f}C|{device_id}|DCO{dco_id}|NMOS={code:02d}"
+                f"{condition.chip_id}|T={condition.temperature_c:.0f}C|{device_id}|DCO{dco_id}|D={d_code:02d}"
             )
 
+            # D=0 turns off all 4 NMOS footers -> use shorter timeout so sweep doesn't stall
+            timeout_s = 1.5 if d_code == 0 else 12.0
             sample = self.scope_source.measure_average(
                 num_samples=condition.samples_per_point,
                 settling_time_s=condition.settling_time_s,
+                timeout_s=timeout_s,
             )
 
             osc_hz = (
-                sample.divided_hz * obs_divider
+                sample.divided_hz * CLK_CHECK_DIVIDER
                 if (sample.valid and sample.divided_hz is not None)
                 else None
             )
             pt = CharacterizationPoint(
-                nmos_code=code,
-                obs_div_sel=obs_div_sel,
-                measured_divided_hz=sample.divided_hz,
+                d_code=d_code,
+                clk_check_hz=sample.divided_hz,
                 osc_freq_hz=osc_hz,
                 method=sample.method,
                 valid=sample.valid and osc_hz is not None,
@@ -146,12 +153,18 @@ class DCOAutoConfigEngine:
             char.points.append(pt)
 
             if on_point:
-                on_point(pt, code + 1, 16)
+                on_point(pt, d_code + 1, 16)
             if on_log:
-                on_log(
-                    f"  NMOS={code:2d} ({cfg.nmos_bits_str}) -> "
-                    f"Div={format_freq(pt.measured_divided_hz)} | f_osc={format_freq(pt.osc_freq_hz)} ({pt.method})"
-                )
+                if pt.valid:
+                    on_log(
+                        f"  D={d_code:2d} ({cfg.d_bits_str}) -> "
+                        f"CLK_CHECK={format_freq(pt.clk_check_hz)} | "
+                        f"OSC_CLK={format_freq(pt.osc_freq_hz)} ({pt.method})"
+                    )
+                else:
+                    on_log(
+                        f"  D={d_code:2d} ({cfg.d_bits_str}) -> 발진 없음 / 측정 불가 ({pt.method})"
+                    )
 
         key = (condition.chip_id, condition.temperature_c, device_id, dco_id)
         self.char_cache[key] = char
@@ -163,9 +176,9 @@ class DCOAutoConfigEngine:
         target_hz: float,
     ) -> tuple[Optional[DCOConfig], Optional[float], Optional[float]]:
         """
-        Evaluate all 16 (nmos_code) x 16 (div_sel 0..15) combinations using
-        the 16-point characterization table.
-        Returns (best_config, predicted_hz, signed_error_pct).
+        Evaluate all valid (D[3:0], DIV[3:0]) combinations using the 16-pt table:
+          CLKOUT = f_osc(D) / 2^DIV
+        Returns (best_config, predicted_clkout_hz, signed_error_pct).
         """
         valid_pts = char.valid_points()
         if not valid_pts or target_hz <= 0:
@@ -178,15 +191,15 @@ class DCOAutoConfigEngine:
 
         for pt in valid_pts:
             assert pt.osc_freq_hz is not None
-            for div_sel in range(16):
-                pred_hz = pt.osc_freq_hz / (1 << div_sel)
+            for div_code in range(16):
+                pred_hz = pt.osc_freq_hz / (1 << div_code)
                 signed_err = ((pred_hz - target_hz) / target_hz) * 100.0
                 abs_err = abs(signed_err)
                 if abs_err < best_abs_err:
                     best_abs_err = abs_err
                     best_signed_err = signed_err
                     best_pred = pred_hz
-                    best_cfg = DCOConfig(nmos_code=pt.nmos_code, div_sel=div_sel, enabled=True)
+                    best_cfg = DCOConfig(d=pt.d_code, div=div_code, en=True, dco_sel=True)
 
         return best_cfg, best_pred, best_signed_err
 
@@ -195,13 +208,13 @@ class DCOAutoConfigEngine:
         valid_osc = [p.osc_freq_hz for p in char.valid_points() if p.osc_freq_hz is not None]
         if not valid_osc:
             return "유효한 16-pt 특성 측정값 없음"
-        max_possible = max(valid_osc)  # div_sel = 0 (2^0 = 1)
-        min_possible = min(valid_osc) / (1 << 15)  # div_sel = 15 (2^15)
+        max_possible = max(valid_osc)  # DIV = 0 (2^0 = 1)
+        min_possible = min(valid_osc) / CLK_CHECK_DIVIDER  # DIV = 15 (2^15)
         if target_hz > max_possible:
             return f"최대 발진 주파수({format_freq(max_possible)}) 초과"
         if target_hz < min_possible:
             return f"최소 분주 주파수({format_freq(min_possible)}) 미만"
-        return f"NMOS/분주비 스텝 간 회색 지대 (최근접 오차 {err_pct:+.2f}%)"
+        return f"D[3:0]/DIV[3:0] 스텝 간 회색 지대 (최근접 오차 {err_pct:+.2f}%)"
 
     def search_target_frequencies(
         self,
@@ -213,9 +226,8 @@ class DCOAutoConfigEngine:
         on_log: Optional[Callable[[str], None]] = None,
     ) -> list[TargetSearchResult]:
         """
-        Search optimal DCOConfig for each target frequency in `condition.target_freqs_hz`.
-        Uses cached or newly measured 16-point characterization, applies best config to FPGA,
-        optionally verifies on scope, and flags MATCHED vs GREY_ZONE.
+        Find optimal (D[3:0], DIV[3:0]) for each target CLKOUT in `condition.target_freqs_hz`.
+        Applies the config via JTAG and verifies via fixed 2^15 CLK_CHECK pin on oscilloscope.
         """
         key = (condition.chip_id, condition.temperature_c, device_id, dco_id)
         if char is None:
@@ -231,14 +243,16 @@ class DCOAutoConfigEngine:
 
         self._active_device_id = device_id
         dev.select_output_mux(dco_id)
+        # CLK_CHECK is ALWAYS 2^15 divided
+        self.scope_source.set_divider(CLK_CHECK_DIVIDER)
 
         results: list[TargetSearchResult] = []
         total = len(condition.target_freqs_hz)
 
         if on_log:
             on_log(
-                f"[{device_id}/DCO{dco_id}] 목표 주파수 {total}개 자동 탐색 시작 "
-                f"(허용 오차 ±{condition.tolerance_pct:.2f}%)"
+                f"[{device_id}/DCO{dco_id}] 목표 CLKOUT {total}개 자동 탐색 시작 "
+                f"(허용 오차 ±{condition.tolerance_pct:.2f}%, 검증: CLK_CHECK 2^15 고정)"
             )
 
         for idx, target_hz in enumerate(condition.target_freqs_hz):
@@ -266,61 +280,32 @@ class DCOAutoConfigEngine:
                     on_result(res, idx + 1, total)
                 continue
 
+            # Write final DCOConfig (D[3:0], DIV[3:0], EN=1, DCO_SEL=1) to FPGA
+            dev.write_dco_config(dco_id, best_cfg)
+
             measured_hz: Optional[float] = None
             final_err_pct = pred_err_pct
             note = ""
 
             if condition.verify_on_hw:
-                # Apply the chosen config to FPGA via JTAG
-                if pred_hz <= self.max_direct_verify_hz:
-                    # Direct measurement at the chosen div_sel
-                    dev.write_dco_config(dco_id, best_cfg)
-                    self.scope_source.set_divider(1)
-                    self.scope_source.set_tag(
-                        f"{condition.chip_id}|{device_id}|DCO{dco_id}|TGT={format_freq(target_hz)}"
-                    )
-                    sample = self.scope_source.measure_average(
-                        num_samples=condition.samples_per_point,
-                        settling_time_s=condition.settling_time_s,
-                    )
-                    if sample.valid and sample.divided_hz is not None:
-                        measured_hz = sample.divided_hz
-                        final_err_pct = ((measured_hz - target_hz) / target_hz) * 100.0
-                else:
-                    # High frequency (> scope direct limit): verify via obs_div_sel, then apply final div_sel
-                    obs_div = 1 << condition.obs_div_sel
-                    obs_cfg = DCOConfig(
-                        nmos_code=best_cfg.nmos_code,
-                        div_sel=condition.obs_div_sel,
-                        enabled=True,
-                    )
-                    dev.write_dco_config(dco_id, obs_cfg)
-                    self.scope_source.set_divider(obs_div)
-                    self.scope_source.set_tag(
-                        f"{condition.chip_id}|{device_id}|DCO{dco_id}|VERIFY_OBS"
-                    )
-                    sample = self.scope_source.measure_average(
-                        num_samples=condition.samples_per_point,
-                        settling_time_s=condition.settling_time_s,
-                    )
-                    # Now set the actual target config on the FPGA
-                    dev.write_dco_config(dco_id, best_cfg)
-                    if sample.valid and sample.divided_hz is not None:
-                        measured_osc = sample.divided_hz * obs_div
-                        measured_hz = measured_osc / best_cfg.divider_ratio
-                        final_err_pct = ((measured_hz - target_hz) / target_hz) * 100.0
-                        note = f"2^{condition.obs_div_sel} 관측분주로 검증 후 div=2^{best_cfg.div_sel} 적용"
-            else:
-                dev.write_dco_config(dco_id, best_cfg)
+                self.scope_source.set_tag(
+                    f"{condition.chip_id}|{device_id}|DCO{dco_id}|D={best_cfg.d}|DIV={best_cfg.div}"
+                )
+                sample = self.scope_source.measure_average(
+                    num_samples=condition.samples_per_point,
+                    settling_time_s=condition.settling_time_s,
+                )
+                if sample.valid and sample.divided_hz is not None:
+                    measured_osc = sample.divided_hz * CLK_CHECK_DIVIDER
+                    measured_hz = measured_osc / best_cfg.divider_ratio
+                    final_err_pct = ((measured_hz - target_hz) / target_hz) * 100.0
 
             if abs(final_err_pct) <= condition.tolerance_pct:
                 status = MatchStatus.MATCHED
-                if not note:
-                    note = "허용 오차 내 매칭 완료"
+                note = "허용 오차 내 매칭 완료 (CLK_CHECK 검증)" if measured_hz else "예측 매칭 완료"
             else:
                 status = MatchStatus.GREY_ZONE
-                gz_reason = self._explain_grey_zone(char, target_hz, final_err_pct)
-                note = f"{gz_reason} | {note}" if note else gz_reason
+                note = self._explain_grey_zone(char, target_hz, final_err_pct)
 
             res = TargetSearchResult(
                 chip_id=condition.chip_id,
@@ -343,8 +328,8 @@ class DCOAutoConfigEngine:
             if on_log:
                 on_log(
                     f"  [{status.value:9s}] Target={format_freq(target_hz)} -> "
-                    f"NMOS={best_cfg.nmos_code:2d}({best_cfg.nmos_bits_str}), Div=2^{best_cfg.div_sel} | "
-                    f"Meas={format_freq(measured_hz or pred_hz)} (Err={final_err_pct:+.2f}%) | {note}"
+                    f"D={best_cfg.d:2d}({best_cfg.d_bits_str}), DIV={best_cfg.div:2d}(2^{best_cfg.div}) | "
+                    f"CLKOUT={format_freq(measured_hz or pred_hz)} (Err={final_err_pct:+.2f}%) | {note}"
                 )
 
         return results
@@ -358,9 +343,7 @@ class DCOAutoConfigEngine:
         on_search_result: Optional[Callable[[TargetSearchResult, int, int], None]] = None,
         on_log: Optional[Callable[[str], None]] = None,
     ) -> tuple[list[DCOCharacterization], list[TargetSearchResult]]:
-        """
-        Execute a full TestCondition across all specified JTAG devices and DCOs.
-        """
+        """Execute a full TestCondition across all specified JTAG devices and DCOs."""
         self.reset_cancel()
         device_ids = condition.device_ids if condition.device_ids else self.jtag_manager.device_ids
         all_chars: list[DCOCharacterization] = []
@@ -418,7 +401,7 @@ class DCOAutoConfigEngine:
         out_dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         safe_chip = chip_id.replace(" ", "_")
-        base = f"dco_{safe_chip}_T{temperature_c:.0f}C_{stamp}"
+        base = f"clockforge_{safe_chip}_T{temperature_c:.0f}C_{stamp}"
 
         json_path = out_dir / f"{base}.json"
         payload = {
@@ -439,14 +422,16 @@ class DCOAutoConfigEngine:
                     "Temp_C",
                     "Device_ID",
                     "DCO_ID",
-                    "Target_Hz",
+                    "Target_CLKOUT_Hz",
                     "Status",
-                    "NMOS_Code",
-                    "NMOS_Bits",
-                    "Div_Sel",
+                    "D[3:0]",
+                    "D_Bits",
+                    "DIV[3:0]",
                     "Divider_Ratio",
-                    "Predicted_Hz",
-                    "Measured_Hz",
+                    "EN",
+                    "DCO_SEL",
+                    "Predicted_CLKOUT_Hz",
+                    "Measured_CLKOUT_Hz",
                     "Error_Pct",
                     "Note",
                 ]
@@ -461,10 +446,12 @@ class DCOAutoConfigEngine:
                         r.dco_id,
                         f"{r.target_hz:.2f}",
                         r.status.value,
-                        cfg.nmos_code if cfg else "",
-                        cfg.nmos_bits_str if cfg else "",
-                        cfg.div_sel if cfg else "",
+                        cfg.d if cfg else "",
+                        cfg.d_bits_str if cfg else "",
+                        cfg.div if cfg else "",
                         cfg.divider_ratio if cfg else "",
+                        int(cfg.en) if cfg else "",
+                        int(cfg.dco_sel) if cfg else "",
                         f"{r.predicted_hz:.2f}" if r.predicted_hz is not None else "",
                         f"{r.measured_hz:.2f}" if r.measured_hz is not None else "",
                         f"{r.error_pct:.3f}" if r.error_pct is not None else "",

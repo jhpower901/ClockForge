@@ -1,11 +1,15 @@
 """
-JTAG / FPGA Hardware Wrapper Abstraction Layer.
+JTAG / FPGA Hardware Wrapper Abstraction Layer matching OSC/DCO netlist pins:
+  D[3:0], DIV[3:0], EN, DCO_SEL, PAD_CLK -> CLKOUT, CLK_CHECK (always genclk / 2^15).
 
-Assumes an intermediate wrapper handles low-level JTAG transport, FPGA register
-mapping, and pin assignments. Supports:
+Supports:
 - Multiple JTAG devices managed simultaneously (MultiJTAGManager)
 - Multiple DCOs per JTAG device (default 2: DCO0, DCO1)
-- Realistic MockJTAGWrapper for full offline testing with process/temperature drift
+- Realistic MockJTAGWrapper reflecting the actual 21-stage DCINV netlist:
+    * EN=0 -> OSC stopped & divider FFs held in reset (CLK_CHECK = 0 Hz)
+    * DCO_SEL=0 -> external PAD_CLK selected
+    * DCO_SEL=1, D[3:0]=0 -> all footer NMOS OFF -> no oscillation (0 Hz)
+    * DCO_SEL=1, D[3:0]=1..15 -> oscillates; CLK_CHECK = f_osc / 2^15 ALWAYS
 """
 
 from __future__ import annotations
@@ -14,7 +18,7 @@ import math
 from abc import ABC, abstractmethod
 from typing import Callable, Optional
 
-from .models import DCOConfig
+from .models import CLK_CHECK_DIVIDER, DCOConfig
 
 
 class JTAGDeviceWrapper(ABC):
@@ -26,7 +30,7 @@ class JTAGDeviceWrapper(ABC):
         self._connected = False
         self._selected_dco: int = 0
         self._configs: dict[int, DCOConfig] = {
-            i: DCOConfig(nmos_code=0, div_sel=15, enabled=True) for i in range(dco_count)
+            i: DCOConfig(d=1, div=0, en=True, dco_sel=True) for i in range(dco_count)
         }
 
     @property
@@ -47,13 +51,15 @@ class JTAGDeviceWrapper(ABC):
 
     @abstractmethod
     def write_dco_config(self, dco_id: int, config: DCOConfig) -> None:
-        """Write 4-bit NMOS width + internal mux divider to the FPGA wrapper."""
+        """
+        Write D[3:0], DIV[3:0], EN, DCO_SEL to the FPGA wrapper.
+        Tip: use `config.to_pin_dict()` to access individual pin values.
+        """
 
     def select_output_mux(self, dco_id: int) -> None:
         """
-        Optional: Route the chosen DCO output to the oscilloscope probe pin
-        when multiple DCOs share a single measurement output pin.
-        Override in hardware wrapper if your FPGA has an output selection mux.
+        Optional: Select which DCO's CLK_CHECK is being observed if multiple DCOs
+        share an external board mux. Override in hardware wrapper if applicable.
         """
         self._validate_dco_id(dco_id)
         self._selected_dco = dco_id
@@ -71,9 +77,12 @@ class JTAGDeviceWrapper(ABC):
 
 class MockJTAGWrapper(JTAGDeviceWrapper):
     """
-    Simulated FPGA JTAG wrapper with realistic 4-bit NMOS DCO characteristics
-    (including non-linear width steps, device/DCO process variation, and
-    temperature coefficient) so grey zones naturally appear during testing.
+    Simulated FPGA JTAG wrapper matching the 21-stage DCINV netlist behavior:
+      - EN=0 -> 0 Hz (stopped & reset)
+      - DCO_SEL=0 -> PAD_CLK (default 100 MHz)
+      - DCO_SEL=1, D[3:0]=0 -> 0 Hz (all 4 footer NMOS OFF)
+      - DCO_SEL=1, D[3:0]=1..15 -> non-linear current-starved ring oscillator
+      - CLK_CHECK output is ALWAYS genclk / 2^15 (32,768), independent of DIV[3:0]
     """
 
     def __init__(
@@ -82,12 +91,14 @@ class MockJTAGWrapper(JTAGDeviceWrapper):
         dco_count: int = 2,
         base_min_hz: float = 120e6,
         base_max_hz: float = 880e6,
+        pad_clk_hz: float = 100e6,
         process_offset_pct: float = 0.0,
         on_sim_freq_update: Optional[Callable[[float], None]] = None,
     ) -> None:
         super().__init__(device_id=device_id, dco_count=dco_count)
         self.base_min_hz = base_min_hz
         self.base_max_hz = base_max_hz
+        self.pad_clk_hz = pad_clk_hz
         self.process_offset_pct = process_offset_pct
         self._temperature_c = 25.0
         self._on_sim_freq_update = on_sim_freq_update
@@ -101,27 +112,36 @@ class MockJTAGWrapper(JTAGDeviceWrapper):
     def disconnect(self) -> None:
         self._connected = False
 
-    def compute_sim_osc_hz(self, dco_id: int, nmos_code: int) -> float:
+    def compute_sim_osc_hz(self, dco_id: int, d_code: int) -> float:
         """
-        Simulate base DCO oscillation frequency for nmos_code (0..15).
-        Higher NMOS width -> more current -> faster oscillation (with slight
-        non-linearity and per-DCO variation).
+        Simulate internal OSC_CLK frequency for D[3:0] (0..15).
+        D=0 turns off all 4 footer NMOS (MM2..MM5) -> no oscillation (0 Hz).
         """
-        # Slight per-DCO process mismatch (~3.5% per DCO index)
+        if d_code <= 0:
+            return 0.0
         dco_factor = 1.0 + (self.process_offset_pct / 100.0) + 0.035 * dco_id
-        # Temperature coefficient: ~ -0.12% / degC relative to 25C
         temp_factor = 1.0 - 0.0012 * (self._temperature_c - 25.0)
-        # Non-linear curve across 0..15 (mild saturation at high width)
-        norm = math.pow(nmos_code / 15.0, 0.82)
+        # Map active codes 1..15 across base_min_hz..base_max_hz with mild saturation
+        norm = math.pow((d_code - 1) / 14.0, 0.80)
         base_hz = self.base_min_hz + (self.base_max_hz - self.base_min_hz) * norm
         return max(1e6, base_hz * dco_factor * temp_factor)
 
-    def get_active_output_hz(self) -> float:
-        cfg = self._configs[self._selected_dco]
-        if not cfg.enabled:
+    def get_genclk_hz(self, dco_id: int) -> float:
+        cfg = self._configs[dco_id]
+        if not cfg.en:
             return 0.0
-        osc_hz = self.compute_sim_osc_hz(self._selected_dco, cfg.nmos_code)
-        return osc_hz / cfg.divider_ratio
+        if not cfg.dco_sel:
+            return self.pad_clk_hz
+        return self.compute_sim_osc_hz(dco_id, cfg.d)
+
+    def get_clk_check_hz(self) -> float:
+        """CLK_CHECK pin is ALWAYS genclk / 2^15 regardless of DIV[3:0]."""
+        genclk = self.get_genclk_hz(self._selected_dco)
+        return genclk / CLK_CHECK_DIVIDER if genclk > 0 else 0.0
+
+    def get_active_output_hz(self) -> float:
+        """Alias returning the physical frequency on the CLK_CHECK monitoring pin."""
+        return self.get_clk_check_hz()
 
     def write_dco_config(self, dco_id: int, config: DCOConfig) -> None:
         self._validate_dco_id(dco_id)
@@ -129,13 +149,12 @@ class MockJTAGWrapper(JTAGDeviceWrapper):
             raise RuntimeError(f"JTAG device '{self.device_id}' is not connected.")
         self._configs[dco_id] = config
         if dco_id == self._selected_dco and self._on_sim_freq_update is not None:
-            # Push the actual divided DCO output pin frequency to the simulated scope
-            self._on_sim_freq_update(self.get_active_output_hz())
+            self._on_sim_freq_update(self.get_clk_check_hz())
 
     def select_output_mux(self, dco_id: int) -> None:
         super().select_output_mux(dco_id)
         if self._on_sim_freq_update is not None:
-            self._on_sim_freq_update(self.get_active_output_hz())
+            self._on_sim_freq_update(self.get_clk_check_hz())
 
 
 class MultiJTAGManager:
@@ -188,7 +207,7 @@ class MultiJTAGManager:
                 dco_count=dcos_per_device,
                 base_min_hz=120e6,
                 base_max_hz=880e6,
-                process_offset_pct=idx * 4.0,  # Slight board-to-board variation
+                process_offset_pct=idx * 4.0,
                 on_sim_freq_update=on_sim_freq_update,
             )
             mgr.register_device(dev)

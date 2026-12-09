@@ -636,8 +636,11 @@ class MockScopeDriver(BaseScopeDriver):
         self._sim_original_hz = max(1e3, min(1.2e9, hz))
 
     def set_sim_pin_freq(self, pin_hz: float) -> None:
-        """Directly set the physical frequency seen at the oscilloscope BNC input pin."""
-        self._sim_pin_hz = max(0.05, min(1.2e9, pin_hz))
+        """Directly set the physical frequency seen at the oscilloscope BNC input pin (0 = stopped)."""
+        if pin_hz <= 0:
+            self._sim_pin_hz = 0.0
+        else:
+            self._sim_pin_hz = max(0.05, min(1.2e9, pin_hz))
 
     def _current_pin_hz(self) -> float:
         if self._sim_pin_hz is not None:
@@ -658,8 +661,11 @@ class MockScopeDriver(BaseScopeDriver):
 
     def measure_frequency(self) -> MeasurementResult:
         now = time.time()
+        pin_hz = self._current_pin_hz()
+        if pin_hz <= 0:
+            return MeasurementResult(now, "FAIL", None, None, False)
         drift = 1.0 + 0.0003 * math.sin((now - self._t0) * 0.7) + np.random.normal(0, 1e-4)
-        div_hz = self._current_pin_hz() * drift
+        div_hz = pin_hz * drift
         orig_hz = div_hz * self.divider
         method = "COUNTER" if div_hz >= LOW_FREQ_THRESHOLD else "PERIOD"
         return MeasurementResult(
@@ -674,8 +680,11 @@ class MockScopeDriver(BaseScopeDriver):
         div_hz = self._current_pin_hz()
         total_span = self._timebase * 10.0
         t = np.linspace(-total_span / 2.0, total_span / 2.0, self.waveform_points)
-        phase = 2.0 * math.pi * div_hz * t
-        v = 0.9 + 0.9 * np.tanh(8.0 * np.sin(phase)) + np.random.normal(0, 0.02, t.size)
+        if div_hz <= 0:
+            v = np.random.normal(0, 0.01, t.size)
+        else:
+            phase = 2.0 * math.pi * div_hz * t
+            v = 0.9 + 0.9 * np.tanh(8.0 * np.sin(phase)) + np.random.normal(0, 0.02, t.size)
         return WaveformData(
             time_s=t,
             voltage_v=v,
